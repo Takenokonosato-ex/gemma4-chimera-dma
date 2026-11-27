@@ -1,0 +1,22 @@
+# Build artifacts & compiled binaries
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.o
+*.pdb
+*.ilk
+*.spv
+
+# Models & local logs
+*.gguf
+*.bin
+*.log
+
+# Python / IDE caches
+__pycache__/
+*.pyc
+.vs/
+.vscode/
+.idea/
