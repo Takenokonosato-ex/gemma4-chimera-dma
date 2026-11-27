@@ -1,0 +1,130 @@
+#version 450
+// lm_head_q6k.comp - Zero-LDS Polaris Wave64 SoA Q6_K LM Head Compute Shader (v3)
+// - ZERO s_x LDS (uses Polaris 2 MB L2 cache -> 100% Wave64 CU occupancy!)
+// - All 64 lanes of a Wave64 cooperate on 1 row (lanes 0..31 = even blocks, lanes 32..63 = odd blocks -> 256B contiguous reads!)
+// - 4 Wave64s/workgroup (256 threads), 16 rows/Wave64 = 64 rows/workgroup -> only 1 KB LDS total!
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QlBuf { uint  ql_buf[]; };
+layout(std430, binding = 1) readonly buffer QhBuf { uint  qh_buf[]; };
+layout(std430, binding = 2) readonly buffer ScBuf { uint  sc_buf[]; };
+layout(std430, binding = 3) readonly buffer DBuf  { uint  d_buf[];  };
+layout(std430, binding = 4) readonly buffer XBuf  { float x_in[];   };
+layout(std430, binding = 5) writeonly buffer OutVal { float out_val[]; };
+layout(std430, binding = 6) writeonly buffer OutIdx { int   out_idx[]; };
+
+layout(push_constant) uniform PushConst {
+    int   vocab_start;
+    int   vocab_count;
+    int   K;           // 5376 (21 super-blocks)
+    float softcap;     // 30.0
+    int   n_blocks_x;  // gridDim.x
+} pc;
+
+shared float s_red[256]; // ONLY 1.0 KB LDS -> 100% Wave64 CU occupancy on Polaris!
+shared float s_bv[4];
+shared int   s_bi[4];
+
+void main() {
+    uint tid    = gl_LocalInvocationID.x;
+    uint wave   = tid >> 6;   // Wave64 0..3
+    uint wlane  = tid & 63u;  // 0..63
+    uint blk_g  = wlane >> 5; // 0 (even blocks) or 1 (odd blocks)
+    uint lane   = wlane & 31u;// 0..31
+    uint t_tok  = gl_WorkGroupID.y;
+    uint x_off  = t_tok * uint(pc.K);
+    int  nb     = pc.K >> 8;  // 21
+
+    uint half_idx = lane >> 4;
+    uint which    = (lane >> 3) & 1u;
+    uint u        = lane & 7u;
+    uint is_v     = u >> 2;
+    uint shift_lo = which << 1;
+    uint shift_hi = shift_lo + 4u;
+    uint qh_lane  = (half_idx << 3) + u;
+    uint sc_lo_i  = (half_idx << 3) + is_v + (which << 1);
+    uint sc_hi_i  = sc_lo_i + 4u;
+    uint sc_lo_w  = sc_lo_i >> 2;
+    int  sc_lo_b  = int((sc_lo_i & 3u) * 8u);
+    uint sc_hi_w  = sc_hi_i >> 2;
+    int  sc_hi_b  = int((sc_hi_i & 3u) * 8u);
+    uint x_rel_lo = half_idx * 128u + which * 32u + u * 4u;
+    uint x_rel_hi = x_rel_lo + 64u;
+
+    float best_v = -1e30;
+    int   best_i = pc.vocab_start;
+
+    int row_base = int(gl_WorkGroupID.x) * 64 + int(wave);
+
+    for (int r = 0; r < 16; r++) {
+        int row = row_base + r * 4;
+        float acc = 0.0;
+        if (row < pc.vocab_count) {
+            uint base_blk = uint(row) * uint(nb);
+            for (int ib = int(blk_g); ib < nb; ib += 2) {
+                uint idx = base_blk + uint(ib);
+                vec2 d2 = unpackHalf2x16(d_buf[idx >> 1]);
+                float d = ((idx & 1u) == 0u) ? d2.x : d2.y;
+
+                uint qlw = ql_buf[idx * 32u + lane];
+                uint qhw = qh_buf[idx * 16u + qh_lane];
+                float sc_lo = float(bitfieldExtract(int(sc_buf[idx * 4u + sc_lo_w]), sc_lo_b, 8));
+                float sc_hi = float(bitfieldExtract(int(sc_buf[idx * 4u + sc_hi_w]), sc_hi_b, 8));
+
+                uint xb_lo = x_off + uint(ib) * 256u + x_rel_lo;
+                uint xb_hi = x_off + uint(ib) * 256u + x_rel_hi;
+
+                uint qlb0 = qlw & 0xFFu;         uint qhb0 = qhw & 0xFFu;
+                uint qlb1 = (qlw >> 8) & 0xFFu;  uint qhb1 = (qhw >> 8) & 0xFFu;
+                uint qlb2 = (qlw >> 16) & 0xFFu; uint qhb2 = (qhw >> 16) & 0xFFu;
+                uint qlb3 = (qlw >> 24);         uint qhb3 = (qhw >> 24);
+
+                float slo = float(int((qlb0 & 0xFu) | (((qhb0 >> shift_lo) & 3u) << 4)) - 32) * x_in[xb_lo + 0u]
+                          + float(int((qlb1 & 0xFu) | (((qhb1 >> shift_lo) & 3u) << 4)) - 32) * x_in[xb_lo + 1u]
+                          + float(int((qlb2 & 0xFu) | (((qhb2 >> shift_lo) & 3u) << 4)) - 32) * x_in[xb_lo + 2u]
+                          + float(int((qlb3 & 0xFu) | (((qhb3 >> shift_lo) & 3u) << 4)) - 32) * x_in[xb_lo + 3u];
+
+                float shi = float(int((qlb0 >> 4)   | (((qhb0 >> shift_hi) & 3u) << 4)) - 32) * x_in[xb_hi + 0u]
+                          + float(int((qlb1 >> 4)   | (((qhb1 >> shift_hi) & 3u) << 4)) - 32) * x_in[xb_hi + 1u]
+                          + float(int((qlb2 >> 4)   | (((qhb2 >> shift_hi) & 3u) << 4)) - 32) * x_in[xb_hi + 2u]
+                          + float(int((qlb3 >> 4)   | (((qhb3 >> shift_hi) & 3u) << 4)) - 32) * x_in[xb_hi + 3u];
+
+                acc += d * (sc_lo * slo + sc_hi * shi);
+            }
+        }
+
+        // 64-lane Wave64 reduction in 1 KB LDS
+        s_red[tid] = acc;
+        barrier();
+        if (wlane < 32u) s_red[tid] += s_red[tid + 32u];
+        barrier();
+        if (wlane < 16u) s_red[tid] += s_red[tid + 16u];
+        barrier();
+        if (wlane < 8u)  s_red[tid] += s_red[tid + 8u];
+        barrier();
+        if (wlane < 4u)  s_red[tid] += s_red[tid + 4u];
+        barrier();
+        if (wlane < 2u)  s_red[tid] += s_red[tid + 2u];
+        barrier();
+        if (wlane == 0u && row < pc.vocab_count) {
+            float v = s_red[tid] + s_red[tid + 1u];
+            if (pc.softcap > 0.0) v = pc.softcap * tanh(v / pc.softcap);
+            if (v > best_v) { best_v = v; best_i = pc.vocab_start + row; }
+        }
+        barrier();
+    }
+
+    if (wlane == 0u) { s_bv[wave] = best_v; s_bi[wave] = best_i; }
+    barrier();
+
+    if (tid == 0u) {
+        float bv = s_bv[0]; int bi = s_bi[0];
+        for (int w = 1; w < 4; w++) {
+            if (s_bv[w] > bv) { bv = s_bv[w]; bi = s_bi[w]; }
+        }
+        uint out_pos = t_tok * uint(pc.n_blocks_x) + gl_WorkGroupID.x;
+        out_val[out_pos] = bv;
+        out_idx[out_pos] = bi;
+    }
+}
